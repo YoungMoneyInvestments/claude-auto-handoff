@@ -51,6 +51,11 @@ let lineage: Lineage | undefined
 // response's own output. turn.complete alone missed a turn whose reads jumped from 63k
 // straight past the window, because the request that would have measured it failed.
 let unmeasured = 0
+// Code Mode: the model calls only these, and its scripts call every other tool.
+const isScriptTool = (tool: string) => tool === 'REPL' || tool === 'Poll'
+// Whether this session's main loop works through scripts. A tool call is then a script's own: its
+// output goes to the script, and the conversation receives only what REPL and Poll return.
+let scripted = false
 // The session whose tool call the gate refused. The refusal tells the model a handoff is coming,
 // so one must follow even when the next response measures under the threshold: the gate counts
 // tool output at CHARS_PER_TOKEN, which ran high in a live test (projected 83.7k, measured 72.5k)
@@ -536,6 +541,7 @@ export const register: Register = (on, options) => {
   // 437k with no request in between for turn.step to stop. A refused call never runs; the
   // next request trips turn.step and the handoff goes through the normal path.
   on('tool.call', async ($, e, next) => {
+    if (isScriptTool(e.tool)) return next(e) // counted by the hooks below, which name them
     if (!e.agentId) {
       try {
         const sessionId = await $.session.id()
@@ -555,6 +561,22 @@ export const register: Register = (on, options) => {
         await log($, `tool.call gate error ${String(err)}`)
       }
     }
+    const r = await next(e)
+    if (!e.agentId && !scripted && typeof r.text === 'string') unmeasured += Math.ceil(r.text.length / CHARS_PER_TOKEN)
+    return r
+  })
+
+  // The engine raises the model's own REPL and Poll calls only for a matcher that names them. Their
+  // results are what lands in the next request. Before this, the hook above counted every file a
+  // script touched and none of the results: on 2026-12-06 one edit() of a 2.6 MB log projected
+  // 609,951 tokens for a session measured at 75,746, and cleared it.
+  on('tool.call', { tool: 'REPL' }, async (_$, e, next) => {
+    if (!e.agentId) scripted = true // before next: the script's calls run beneath it
+    const r = await next(e)
+    if (!e.agentId && typeof r.text === 'string') unmeasured += Math.ceil(r.text.length / CHARS_PER_TOKEN)
+    return r
+  })
+  on('tool.call', { tool: 'Poll' }, async (_$, e, next) => {
     const r = await next(e)
     if (!e.agentId && typeof r.text === 'string') unmeasured += Math.ceil(r.text.length / CHARS_PER_TOKEN)
     return r
