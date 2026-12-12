@@ -30,7 +30,7 @@ const SHIPPED_INSTRUCTIONS = `## Instructions
 {{/priority}}
 
 This turn was triggered by the system, not by a user.
-{{#priority}}Do the PRIORITY request and nothing else.{{/priority}}
+{{#priority}}Do the PRIORITY request first, then carry on with the rest of the workstream.{{/priority}}
 {{^priority}}If the brief includes in-progress or pending work, continue that work immediately.{{/priority}}
 
 **You MUST produce a text response before ending your turn.**
@@ -404,7 +404,8 @@ describe('auto-handoff', () => {
     await settle(() => calls.cleared > 0)
     const written = calls.written['/home/test/.claude/state/auto-handoff/old-session.md'] ?? ''
     expect(written).toContain('**PRIORITY:')
-    expect(written).toContain('Do the PRIORITY request and nothing else.')
+    expect(written).toContain('Do the PRIORITY request first, then carry on with the rest of the workstream.')
+    expect(written).not.toContain('nothing else')
     expect(written.indexOf('**PRIORITY:')).toBeLessThan(written.indexOf('## Session Handoff Brief'))
   })
 
