@@ -283,6 +283,7 @@ describe('auto-handoff', () => {
     expect(calls.cleared).toBe(1)
     expect(brief).toContain('did not return a usable brief')
     expect(brief).toContain('- /repo/src/a.ts')
+    expect(brief).toContain('Never Read the transcript whole')
   })
 
   test('a Haiku reply with no brief sections is replaced by the facts', async ($, on) => {
@@ -668,6 +669,21 @@ describe('auto-handoff', () => {
     expect(calls.compacts).toBe(0)
     await settle(() => calls.cleared > 0)
     expect(calls.cleared).toBe(1)
+  })
+
+  test('a call refused after auto-compact started the handoff names that, not a false threshold', async ($, on) => {
+    engine(on, { tokens: 371_000, env: { AUTO_HANDOFF_TOKENS: '750000' } })
+    await $.session.compact({ trigger: 'auto', messages: BASIC })
+    const refused = await $.tool.call({ tool: 'Bash', command: 'git status' } as never)
+    const deny = 'deny' in refused ? refused.deny ?? '' : ''
+    expect(deny).toContain('compaction point at 371k, before the 750k handoff line')
+    expect(deny).not.toContain('≥')
+  })
+
+  test('a session well under its line keeps its tools', async ($, on) => {
+    engine(on, { tokens: 371_000, env: { AUTO_HANDOFF_TOKENS: '750000' } })
+    const ran = await $.tool.call({ tool: 'Bash', command: 'git status' } as never)
+    expect('deny' in ran).toBe(false)
   })
 
   test('a manual /compact is left alone', async ($, on) => {

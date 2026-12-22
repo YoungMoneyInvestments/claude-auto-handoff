@@ -303,6 +303,10 @@ async function handoff($: EngineInterface, sessionId: string, tokens: number, th
   }
 }
 
+// Why the handoff under way started, for the calls refused while it runs. Printing "projected ≥
+// threshold" for all of them told sessions "379k ≥ 750k" when auto-compact had started it.
+let handoffReason = ''
+
 // Shared by turn.complete and turn.step: the fired, kill-switch and loop-guard checks, then
 // the handoff itself. Returns true when a handoff started.
 async function tryHandoff($: EngineInterface, sessionId: string, tokens: number, threshold: number, via: string): Promise<boolean> {
@@ -333,6 +337,9 @@ async function tryHandoff($: EngineInterface, sessionId: string, tokens: number,
 
   inFlight = true
   gated = undefined
+  handoffReason = via === 'session.compact'
+    ? `Claude Code reached its own compaction point at ${k(tokens)}, before the ${k(threshold)} handoff line`
+    : `the context reached the ${k(threshold)} handoff line`
   await $.store.set(`fired:${sessionId}`, 'briefing')
   await log($, `threshold session=${sessionId} tokens=${tokens} threshold=${threshold} via=${via}`)
   showPanel($, { header: { mark: 'spin', text: `auto-handoff · ${k(tokens)} / ${k(threshold)}` }, steps: [{ mark: 'spin', text: 'writing brief' }] },
@@ -553,9 +560,13 @@ export const register: Register = (on, options) => {
         const projected = (tokens ?? 0) + unmeasured
         const threshold = await thresholdFor($, sessionId)
         if (inFlight || pending || (tokens !== undefined && projected >= threshold && await canHandOff($, sessionId))) {
-          if (!inFlight && !pending) gated = sessionId
-          await log($, `tool refused session=${sessionId} tool=${e.tool} projected=${projected} threshold=${threshold}`)
-          return { deny: `[auto-handoff] Not run: the context is past the handoff threshold (${k(projected)} ≥ ${k(threshold)}). This session is handing off to a fresh one, which will redo this call. Make no more tool calls.` }
+          const underway = inFlight || pending !== undefined
+          if (!underway) gated = sessionId
+          await log($, `tool refused session=${sessionId} tool=${e.tool} projected=${projected} threshold=${threshold}${underway ? ` handoff under way: ${handoffReason}` : ''}`)
+          const why = underway
+            ? `a handoff to a fresh session is already under way (${handoffReason}). The fresh session will redo this call.`
+            : `the context is past the handoff threshold (${k(projected)} ≥ ${k(threshold)}). This session is handing off to a fresh one, which will redo this call.`
+          return { deny: `[auto-handoff] Not run: ${why} Make no more tool calls.` }
         }
       } catch (err) {
         await log($, `tool.call gate error ${String(err)}`)
