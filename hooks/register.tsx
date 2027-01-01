@@ -219,7 +219,7 @@ const PRIOR_BRIEF_CHARS = 8_000
 async function priorBriefText($: EngineInterface, messages: readonly SessionMessage[]): Promise<string | undefined> {
   for (let i = messages.length - 1; i >= 0; i--) {
     const m = messages[i]
-    if (m.role !== 'user' || !m.text.startsWith(SEED_PREFIX)) continue
+    if (m?.role !== 'user' || !m.text.startsWith(SEED_PREFIX)) continue
     const path = m.text.match(SEED_BRIEF)?.[1]
     if (!path) continue
     const text = await readText($, path)
@@ -584,6 +584,7 @@ export const register: Register = (on, options) => {
   // results are what lands in the next request. Before this, the hook above counted every file a
   // script touched and none of the results: on 2026-12-06 one edit() of a 2.6 MB log projected
   // 609,951 tokens for a session measured at 75,746, and cleared it.
+  // @ts-expect-error The engine emits the literal REPL matcher, which the SDK union omits.
   on('tool.call', { tool: 'REPL' }, async (_$, e, next) => {
     if (!e.agentId) scripted = true // before next: the script's calls run beneath it
     const r = await next(e)
