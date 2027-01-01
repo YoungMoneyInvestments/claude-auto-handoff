@@ -27,7 +27,7 @@ Auto-compact summarizes in place, and you can't control what it keeps. A handoff
 
    It needs `jq`. It finds the link in the previous brief's header, which names this session in `to:` and the page in `viewer:`.
 
-Loop guards stop a fresh session that starts large from handing off again right away. They also cap how many handoffs run in a row before you type something.
+Loop guards stop a fresh session that starts large from handing off again right away. A second guard limits consecutive handoffs without a user prompt or confirmed file edit. The count follows the handoff across reloads.
 
 ## Install
 
@@ -51,7 +51,7 @@ Every setting is a row in `/config` under auto-handoff. They're stored in `~/.cl
 | Setting | Default | What it does |
 |---|---|---|
 | `threshold` | `250000` | Context tokens that trigger a handoff. Sized for the 1M window (a 200k-window model auto-compacts near 167k, before this fires): it leaves room for the brief and the turn in flight. Known model families use their own line instead (Haiku 95k, Sonnet 400k, Opus 600k, Fable 750k, GPT-6 260k); this value applies to other models. A seeded session hands off no sooner than 40k past its own starting size, whatever the line says. Its starting size is the larger of its first two requests, because Claude Code sends the skill, tool and agent listings with the second. When that moves the line, the panel tells you where it actually is |
-| `maxConsecutiveHandoffs` | `2` | Handoffs allowed before you type a prompt; past this, the mod pauses until you do |
+| `maxConsecutiveHandoffs` | `2` | Handoffs allowed without a user prompt or confirmed file edit |
 | `briefTemplate` | `~/.claude/auto-handoff/brief.md` | Your copy of the sections Haiku writes |
 | `instructionsTemplate` | `~/.claude/auto-handoff/instructions.md` | Your copy of what the fresh session is told to do |
 | `ignoreFiles` | blank | Regex for edited files to leave out of the brief, such as caches or synced state |

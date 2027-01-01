@@ -103,6 +103,14 @@ export function handoffTitle(summary: string | undefined, messages: readonly Ses
   return undefined
 }
 
+export function hasConfirmedEdit(messages: readonly SessionMessage[], ignoreFiles?: RegExp): boolean {
+  return messages.some(message => message.toolUses.some(tool => {
+    const path = tool.input.file_path ?? tool.input.notebook_path
+    return EDIT_TOOLS.has(tool.tool) && typeof path === 'string' && path.length > 0
+      && tool.text !== undefined && !tool.isError && !ignoreFiles?.test(path)
+  }))
+}
+
 /** ignoreFiles: paths that never count as edits (auto-synced state, caches); the ignoreFiles setting. */
 export function extractFacts(messages: readonly SessionMessage[], ignoreFiles?: RegExp): Facts {
   const files = new Set<string>()
@@ -180,7 +188,7 @@ function handoffNumbersBlock(f: Facts): string {
   if (f.handoffTokens !== undefined) lines.push(`- **Tokens at handoff:** ${f.handoffTokens} (${k(f.handoffTokens)})`)
   if (f.threshold !== undefined) lines.push(`- **Threshold:** ${f.threshold} (${k(f.threshold)})${f.thresholdSource ? `, from ${f.thresholdSource}` : ''}`)
   if (f.seededSessionStartSize !== undefined) lines.push(`- **This session's starting size (seeded from a handoff):** ${f.seededSessionStartSize} (${k(f.seededSessionStartSize)})`)
-  if (f.unattendedCount !== undefined) lines.push(`- **Handoffs in a row with no user message:** ${f.unattendedCount}`)
+  if (f.unattendedCount !== undefined) lines.push(`- **Handoffs in a row without progress:** ${f.unattendedCount}`)
   if (f.briefAuthor) lines.push(`- **Brief written by:** ${f.briefAuthor}`)
   return lines.length ? `## Handoff Numbers\n${lines.join('\n')}\n` : ''
 }

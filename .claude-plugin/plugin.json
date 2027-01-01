@@ -17,8 +17,8 @@
     },
     "maxConsecutiveHandoffs": {
       "type": "number",
-      "title": "Handoffs in a row without a message",
-      "description": "Handoffs allowed before you type a prompt. Past this the mod pauses until you send one.",
+      "title": "Handoffs in a row without progress",
+      "description": "Handoffs allowed without a user prompt or confirmed file edit. The mod pauses at the limit.",
       "default": 2
     },
     "maxChainDepth": {

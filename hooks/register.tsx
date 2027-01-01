@@ -1,5 +1,5 @@
 import type { EngineInterface, Register, SessionMessage, Timer } from 'claude-code'
-import { assembleBrief, briefPrompt, extractFacts, handoffTitle, isValidBrief, markUnverifiedFigures } from './brief.ts'
+import { assembleBrief, briefPrompt, extractFacts, handoffTitle, hasConfirmedEdit, isValidBrief, markUnverifiedFigures } from './brief.ts'
 import { chainOf, parseBrief, renderPage, viewerLink, withHeader } from './viewer.ts'
 import type { Entry } from './viewer.ts'
 import { SERVER_JS, parseAddress } from './server.ts'
@@ -25,7 +25,7 @@ const TITLE_MARK = '↪'
 
 // problem: why the brief is facts only, when Haiku's summary was unusable.
 // title: what the fresh session is called in a session list (see handoffTitle).
-type Pending = { oldSession: string; briefPath: string; tokens: number; chain: string; link: string; title: string; problem?: string }
+type Pending = { oldSession: string; briefPath: string; tokens: number; chain: string; link: string; title: string; unattendedCount: number; problem?: string }
 
 
 
@@ -38,7 +38,6 @@ let seededSession: string | undefined
 let floor: number | undefined
 let baselineRequests = 0
 let settled = false
-let unattended = 0 // handoffs since the user last typed a prompt
 let pausedSession: string | undefined
 // The handoff the fresh session came from, until its first request is measured and shown on the panel.
 let handedFrom: { session: string; tokens: number; link: string; problem?: string } | undefined
@@ -56,11 +55,6 @@ const isScriptTool = (tool: string) => tool === 'REPL' || tool === 'Poll'
 // Whether this session's main loop works through scripts. A tool call is then a script's own: its
 // output goes to the script, and the conversation receives only what REPL and Poll return.
 let scripted = false
-// The session whose tool call the gate refused. The refusal tells the model a handoff is coming,
-// so one must follow even when the next response measures under the threshold: the gate counts
-// tool output at CHARS_PER_TOKEN, which ran high in a live test (projected 83.7k, measured 72.5k)
-// and left a session that stopped working with no handoff.
-let gated: string | undefined
 // From the latest SessionStart; /clear starts a new transcript file.
 let transcriptPath: string | undefined
 
@@ -234,18 +228,17 @@ async function priorBriefText($: EngineInterface, messages: readonly SessionMess
   return undefined
 }
 
-async function handoff($: EngineInterface, sessionId: string, tokens: number, threshold: number) {
+async function handoff($: EngineInterface, sessionId: string, tokens: number, threshold: number, messages: readonly SessionMessage[], unattendedCount: number) {
   try {
     const handoffAt = new Date().toISOString()
     const own = sessionId === seededSession && lineage ? lineage : await storedLineage($, sessionId)
-    const messages = await $.session.messages()
     const facts = extractFacts(messages, cfg.ignoreFiles)
     const { base, source } = await configured($)
     facts.handoffTokens = tokens
     facts.threshold = threshold
     facts.thresholdSource = threshold > base ? `${source} (${k(base)}), raised to leave ${k(MIN_HEADROOM)} above the starting size` : source
     if (sessionId === seededSession && floor !== undefined) facts.seededSessionStartSize = floor
-    facts.unattendedCount = unattended
+    facts.unattendedCount = unattendedCount
     // A session with no lineage starts its chain. One seeded before depth existed stays unknown.
     const depth = own ? own.depth : 1
     if (depth !== undefined) facts.depth = depth
@@ -287,7 +280,7 @@ async function handoff($: EngineInterface, sessionId: string, tokens: number, th
     const link = await viewer($, briefDir, pagesDir, sessionId)
     // A chain keeps its title when the summary failed; with nothing to go on, the folder names the work.
     const title = `${TITLE_MARK} ${handoffTitle(problem ? undefined : checked.text, messages, own?.title) ?? `${cwd.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || 'session'} (continued)`}`
-    pending = { oldSession: sessionId, briefPath, tokens, chain, link, title, problem }
+    pending = { oldSession: sessionId, briefPath, tokens, chain, link, title, unattendedCount, problem }
     steps($, [briefStep(problem), { mark: 'spin', text: 'clearing' }])
     await $.store.set(`fired:${sessionId}`, problem ? `clearing-facts-only:${problem}` : 'clearing')
     await log($, `brief written ${briefPath} (${brief.length} chars, author=${author} depth=${depth} title=${JSON.stringify(title)}); queueing /clear`)
@@ -309,9 +302,15 @@ async function handoff($: EngineInterface, sessionId: string, tokens: number, th
 // threshold" for all of them told sessions "379k ≥ 750k" when auto-compact had started it.
 let handoffReason = ''
 
+async function storedUnattended($: EngineInterface, sessionId: string): Promise<number> {
+  const count = await $.store.get(`unattended:${sessionId}`)
+  return typeof count === 'number' && Number.isSafeInteger(count) && count >= 0 ? count : 0
+}
+
 // Shared by turn.complete and turn.step: the fired, kill-switch and loop-guard checks, then
 // the handoff itself. Returns true when a handoff started.
 async function tryHandoff($: EngineInterface, sessionId: string, tokens: number, threshold: number, via: string): Promise<boolean> {
+  if (inFlight || pending) return false
   const fired = await $.store.get(`fired:${sessionId}`)
   // Every caller checks inFlight first, so a 'briefing' marker seen here is an orphan: the
   // module reloaded mid-handoff and the brief never landed. Retry instead of going quiet.
@@ -325,20 +324,21 @@ async function tryHandoff($: EngineInterface, sessionId: string, tokens: number,
     return false
   }
 
-  // Not marked fired: once the user types, the next turn can hand off.
-  if (unattended >= cfg.maxUnattended) {
+  const messages = await $.session.messages()
+  const unattended = await storedUnattended($, sessionId)
+  const madeProgress = hasConfirmedEdit(messages, cfg.ignoreFiles)
+  // Pause until a user prompt or a confirmed edit. The count follows the seed across reloads.
+  if (!madeProgress && unattended >= cfg.maxUnattended) {
     if (pausedSession !== sessionId) {
       pausedSession = sessionId
-      await log($, `loop guard session=${sessionId}: ${unattended} handoffs with no user prompt; paused until one`)
-      showPanel($, { header: { mark: 'warn', text: `auto-handoff paused after ${unattended} handoffs in a row` }, steps: [{ mark: 'warn', text: 'send a message to resume' }], sticky: true },
-        `paused after ${unattended} handoffs in a row: send a message to resume`)
+      await log($, `loop guard session=${sessionId}: ${unattended} handoffs without a prompt or confirmed edit; paused`)
+      showPanel($, { header: { mark: 'warn', text: `auto-handoff paused after ${unattended} handoffs without progress` }, steps: [{ mark: 'warn', text: 'send a message to resume' }], sticky: true },
+        `paused after ${unattended} handoffs without progress. Send a message to resume.`)
     }
     return false
   }
-  unattended++
-
+  if (inFlight || pending) return false
   inFlight = true
-  gated = undefined
   handoffReason = via === 'session.compact'
     ? `Claude Code reached its own compaction point at ${k(tokens)}, before the ${k(threshold)} handoff line`
     : `the context reached the ${k(threshold)} handoff line`
@@ -347,7 +347,7 @@ async function tryHandoff($: EngineInterface, sessionId: string, tokens: number,
   showPanel($, { header: { mark: 'spin', text: `auto-handoff · ${k(tokens)} / ${k(threshold)}` }, steps: [{ mark: 'spin', text: 'writing brief' }] },
     `context ${k(tokens)} is past ${k(threshold)}: handing off`)
   // Not awaited: the brief can take a while and /clear only runs once the session is idle.
-  handoff($, sessionId, tokens, threshold).finally(() => { inFlight = false })
+  handoff($, sessionId, tokens, threshold, messages, madeProgress ? 0 : unattended + 1).finally(() => { inFlight = false })
   return true
 }
 
@@ -364,9 +364,11 @@ async function paneVar($: EngineInterface): Promise<string | undefined> {
 // Whether tryHandoff would go ahead for this session. The tool gate refuses calls only then,
 // so a session the mod will not hand off (pane, loop guard, already fired) is never blocked.
 async function canHandOff($: EngineInterface, sessionId: string): Promise<boolean> {
-  if (unattended >= cfg.maxUnattended || await paneVar($)) return false
+  if (await paneVar($)) return false
   const fired = await $.store.get(`fired:${sessionId}`)
-  return !fired || fired === 'briefing'
+  if (fired && fired !== 'briefing') return false
+  return await storedUnattended($, sessionId) < cfg.maxUnattended
+    || hasConfirmedEdit(await $.session.messages(), cfg.ignoreFiles)
 }
 
 // The panel above the prompt. A module variable rather than $.state: $.state does not survive
@@ -537,8 +539,8 @@ export const register: Register = (on, options) => {
         return r
       }
       const threshold = await thresholdFor($, sessionId)
-      if (tokens < threshold && gated !== sessionId) return r
-      await tryHandoff($, sessionId, tokens, threshold, gated === sessionId ? 'turn.complete gated' : 'turn.complete')
+      if (tokens < threshold) return r
+      await tryHandoff($, sessionId, tokens, threshold, 'turn.complete')
     } catch (err) {
       await log($, `turn.complete error ${String(err)}`)
     }
@@ -547,8 +549,8 @@ export const register: Register = (on, options) => {
 
   // Tool output lands in the next request; count it before that request is sent. Past the
   // threshold, refuse the call instead: one step of parallel reads took a session from 67k to
-  // 437k with no request in between for turn.step to stop. A refused call never runs; the
-  // next request trips turn.step and the handoff goes through the normal path.
+  // 437k with no request in between for turn.step to stop. Each handoff boundary checks
+  // the context available there even if the tool gate previously refused a call.
   on('tool.call', async ($, e, next) => {
     if (isScriptTool(e.tool)) return next(e) // counted by the hooks below, which name them
     if (!e.agentId) {
@@ -563,12 +565,11 @@ export const register: Register = (on, options) => {
         const threshold = await thresholdFor($, sessionId)
         if (inFlight || pending || (tokens !== undefined && projected >= threshold && await canHandOff($, sessionId))) {
           const underway = inFlight || pending !== undefined
-          if (!underway) gated = sessionId
           await log($, `tool refused session=${sessionId} tool=${e.tool} projected=${projected} threshold=${threshold}${underway ? ` handoff under way: ${handoffReason}` : ''}`)
           const why = underway
-            ? `a handoff to a fresh session is already under way (${handoffReason}). The fresh session will redo this call.`
-            : `the context is past the handoff threshold (${k(projected)} ≥ ${k(threshold)}). This session is handing off to a fresh one, which will redo this call.`
-          return { deny: `[auto-handoff] Not run: ${why} Make no more tool calls.` }
+            ? `a handoff to a fresh session is already under way (${handoffReason}). Make no more tool calls in this turn.`
+            : `the projected context reached the ${k(threshold)} handoff line (estimate ${k(projected)}). If the next request can continue, retry using a bounded search, file offset and limit, or smaller command output.`
+          return { deny: `[auto-handoff] Not run: ${why}` }
         }
       } catch (err) {
         await log($, `tool.call gate error ${String(err)}`)
@@ -608,14 +609,9 @@ export const register: Register = (on, options) => {
         if (tokens !== undefined && !isSeedTurn) {
           const projected = tokens + unmeasured
           const threshold = await thresholdFor($, sessionId)
-          const isGated = gated === sessionId
-          if ((projected >= threshold || isGated) && await tryHandoff($, sessionId, projected, threshold, `turn.step measured=${tokens}${isGated ? ' gated' : ''}`)) {
+          if (projected >= threshold && await tryHandoff($, sessionId, projected, threshold, `turn.step measured=${tokens}`)) {
             unmeasured = 0
-            // A gated session can measure under the threshold here; "would carry" a number below it reads as a bug.
-            const why = projected >= threshold
-              ? `The next request would carry about ${Math.round(projected / 1000)}k tokens (threshold ${Math.round(threshold / 1000)}k).`
-              : `A tool call was refused at the handoff threshold (${Math.round(threshold / 1000)}k).`
-            yield { kind: 'text', index: 0, text: `[auto-handoff] ${why} Stopping this turn to hand off to a fresh session.` }
+            yield { kind: 'text', index: 0, text: `[auto-handoff] The next request projects about ${k(projected)} tokens (threshold ${k(threshold)}). Stopping this turn to hand off to a fresh session.` }
             yield { kind: 'stop', stopReason: 'end_turn', usage: null }
             return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'end_turn', usage: null }
           }
@@ -693,9 +689,13 @@ export const register: Register = (on, options) => {
 
   on('prompt.submit', async ($, e, next) => {
     if (e.origin && USER_ORIGINS.has(e.origin.kind)) {
-      unattended = 0
-      if (pausedSession) hidePanel($) // the pause panel's "send a message to resume" is done
-      pausedSession = undefined
+      try {
+        await $.store.set(`unattended:${await $.session.id()}`, 0)
+        if (pausedSession) hidePanel($)
+        pausedSession = undefined
+      } catch (err) {
+        await log($, `progress reset failed ${String(err)}`)
+      }
     }
     return next(e)
   })
@@ -728,6 +728,7 @@ export const register: Register = (on, options) => {
       const prior = own ? own.depth : 1
       lineage = { from: p.oldSession, chain: p.chain, depth: prior !== undefined ? prior + 1 : undefined, title: p.title.slice(TITLE_MARK.length + 1) }
       await $.store.set(`lineage:${newSession}`, lineage)
+      await $.store.set(`unattended:${newSession}`, p.unattendedCount)
       // The old brief learns where it went, and its chain's pages link forward.
       try {
         const old = parseBrief(await $.fs.read(p.briefPath) as string)
