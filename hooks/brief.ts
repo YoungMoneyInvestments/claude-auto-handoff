@@ -203,14 +203,14 @@ ${list(f.recentErrors, 'None.')}` : ''
   return withLastMessage ? `${all}\n\n## Last Real User Message (verbatim)\n${f.lastUserMessage ?? 'None found.'}` : all
 }
 
-export function briefPrompt(messages: readonly SessionMessage[], facts: Facts, template: string, priorBrief?: string): string {
+export function briefPrompt(messages: readonly SessionMessage[], facts: Facts, template: string, handoffAt: string, priorBrief?: string): string {
   // Data first, instructions last. A chained handoff gets the previous brief too: without it the
   // next summary re-derives the chain's state from prose alone (the seed tells the session not to
   // restate the brief, and the brief arrives as a tool result the summarizer cannot see).
   const prior = priorBrief?.trim()
     ? `## Prior Brief (from the session this one continues)\n${priorBrief.trim()}\n\nCarry its Decisions Made, Dead Ends, Open Questions and Next Step forward. Correct anything the new session proved wrong rather than repeating it verbatim. Do not copy it wholesale.\n\n`
     : ''
-  return `## Extracted Facts\n${factsBlock(facts)}\n\n${prior}## Conversation\n${renderTranscript(messages)}\n\n---\n\n${template.trim()}`
+  return `## Extracted Facts\nHandoff started at ${handoffAt}.\n\n${factsBlock(facts)}\n\n${prior}## Conversation\n${renderTranscript(messages)}\n\n---\n\n${template.trim()}\n\nVerify current work and deadlines against their canonical records when resuming. The conversation and prior brief describe past observations. Report date-sensitive work as requiring that check, with any known workstream note path. Use the handoff timestamp above to place historical dates, and do not assert that an action is currently open, overdue, or not yet due from this input.`
 }
 
 /** A reply that holds none of the template's sections is a dialogue fragment, not a brief. */
@@ -232,6 +232,7 @@ export function hasUnansweredLastRequest(text: string): boolean {
 
 export type BriefContext = {
   sessionId: string
+  handoffAt: string
   /** The session's transcript file. */
   transcript: string
   /** The instructions template, rendered at the top of the brief. */
@@ -241,6 +242,8 @@ export type BriefContext = {
 export function assembleBrief(ctx: BriefContext, facts: Facts, haiku: string | undefined): string {
   const header = `${renderTemplate(ctx.instructions, { priority: haiku ? hasUnansweredLastRequest(haiku) : false })}
 
+Handoff started at ${ctx.handoffAt}. Before acting on the brief, check the current time and read the canonical workstream note or task ledger. Use its latest state for completed work, deadlines, and owner decisions. The conversation summary can be stale.
+
 ## Session Handoff Brief
 
 - **Previous Session:** ${ctx.sessionId}
@@ -248,8 +251,16 @@ export function assembleBrief(ctx: BriefContext, facts: Facts, haiku: string | u
 
 ## How to Use This Brief
 ${haiku ? `${facts.briefAuthor && facts.briefAuthor !== 'haiku' ? `The session's own model (${facts.briefAuthor})` : 'Haiku'} wrote the judgment sections from conversation text with tool output abbreviated. The facts sections came from tool calls in code.` : 'The summary step did not return a usable brief, so this holds only facts extracted in code. Take the task from the last request and the files listed here, and from git. Never Read the transcript whole: it can be larger than the context, and reading it would start another handoff. Search it with grep, or read its end with tail, for anything missing.'} Treat every line as a starting point, not a fact. Before acting on anything here, spawn a subagent to verify: run git status, gh pr view, or Read the file directly. If a fact is missing, grep the transcript before asking the user.`
+  const nextStep = `## Next Step
+Read the canonical workstream note or task ledger and verify the current status before continuing. If no such record exists, verify the latest user request against the current files or repository.`
+  const judgment = haiku?.trim() ?? ''
+  // The template asks for Next Step last. An earlier matching heading may be in the quoted request.
+  const suggested = [...judgment.matchAll(/^##[ \t]+Next Step[ \t]*$/gim)].at(-1)
+  const historical = suggested
+    ? `${judgment.slice(0, suggested.index)}## Suggested Follow-up from the Conversation${judgment.slice(suggested.index + suggested[0].length)}`
+    : judgment
   // A valid Haiku brief already quotes the last request in its own section.
-  return [header, haiku?.trim(), factsBlock(facts, !haiku)].filter(Boolean).join('\n\n')
+  return [header, nextStep, historical, factsBlock(facts, !haiku)].filter(Boolean).join('\n\n')
 }
 
 // A token figure: "93k", "93.1k", "93,105 tokens", "93105 tokens".

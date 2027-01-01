@@ -1,7 +1,7 @@
 import { describe, expect, mock, test } from 'claude-code/testing'
 import type { TestBody } from 'claude-code/testing'
 import type { On, SessionMessage } from 'claude-code'
-import { briefPrompt, extractErrors, extractFacts, factsBlock, handoffTitle, hasUnansweredLastRequest, isValidBrief, markUnverifiedFigures, renderTranscript } from '../hooks/brief.ts'
+import { assembleBrief, briefPrompt, extractErrors, extractFacts, factsBlock, handoffTitle, hasUnansweredLastRequest, isValidBrief, markUnverifiedFigures, renderTranscript } from '../hooks/brief.ts'
 import { modelThreshold } from '../hooks/config.ts'
 import { renderTemplate } from '../hooks/templates.ts'
 import { parseBrief } from '../hooks/viewer.ts'
@@ -227,6 +227,28 @@ describe('auto-handoff', () => {
     expect(calls.renamed).toEqual(['↪ Fixing the parser refactor in lexer'])
     // The user's own /clear, with no handoff pending, is left for the host to title.
     expect((await $.classic.SessionStart({ source: 'clear' })).sessionTitle).toBe(undefined)
+  })
+
+  test('a stale conversation date cannot choose the first step', async ($, on) => {
+    const started = Date.now()
+    const calls = engine(on, {
+      tokens: 255_000,
+      messages: [msg('user', 'On December 25, 2026, check the workstream after December 27.')],
+      brief: '## Next Step\nThe December 27 check is not yet due because today is December 25.',
+    })
+    await $.turn.complete(TURN)
+    await settle(() => calls.cleared > 0)
+    const { header, body } = parseBrief(calls.written['/home/test/.claude/state/auto-handoff/old-session.md'] ?? '')
+    const recorded = Date.parse(header.at ?? '')
+    expect(recorded).toBeGreaterThanOrEqual(started)
+    expect(recorded).toBeLessThanOrEqual(Date.now())
+    expect(calls.prompts[0]).toContain(`Handoff started at ${header.at}`)
+    expect(calls.prompts[0]).toContain('Verify current work and deadlines')
+    const instructions = body.split('## Session Handoff Brief')[0]
+    expect(instructions).toContain(`Handoff started at ${header.at}`)
+    expect(instructions).toContain('check the current time and read the canonical workstream note')
+    expect(body).toContain('## Next Step\nRead the canonical workstream note')
+    expect(body).toContain('## Suggested Follow-up from the Conversation\nThe December 27 check is not yet due')
   })
 
   test('handoffTitle: the work in progress, else the chain title, else the first request, cut at a word', async () => {
@@ -939,7 +961,7 @@ describe('handoff numbers', () => {
   const base = { filesModified: [], commits: [], issues: [] }
 
   test('the prompt carries the real token figures and where the threshold came from', () => {
-    const p = briefPrompt([], { ...base, handoffTokens: 93_105, threshold: 85_000, thresholdSource: 'AUTO_HANDOFF_TOKENS', seededSessionStartSize: 45_000, unattendedCount: 2 }, 'TEMPLATE')
+    const p = briefPrompt([], { ...base, handoffTokens: 93_105, threshold: 85_000, thresholdSource: 'AUTO_HANDOFF_TOKENS', seededSessionStartSize: 45_000, unattendedCount: 2 }, 'TEMPLATE', '2026-12-29T08:00:00.000Z')
     expect(p).toContain('## Handoff Numbers')
     expect(p).toContain('**Tokens at handoff:** 93105 (93k)')
     expect(p).toContain('**Threshold:** 85000 (85k), from AUTO_HANDOFF_TOKENS')
@@ -950,6 +972,23 @@ describe('handoff numbers', () => {
 
   test('no numbers, no section', () => {
     expect(factsBlock(base)).not.toContain('Handoff Numbers')
+  })
+
+  test('a moved handoff clock supersedes old dates in a prior brief and still appears when the model fails', () => {
+    const before = '2026-12-25T18:00:00.000Z'
+    const after = '2026-12-29T08:00:00.000Z'
+    const prior = `Handoff started at ${before}. The December 27 check is not yet due.`
+    const prompt = briefPrompt([], base, 'TEMPLATE', after, prior)
+    expect(prompt.startsWith(`## Extracted Facts\nHandoff started at ${after}.`)).toBe(true)
+    expect(prompt).toContain(prior)
+    const ctx = { sessionId: 'mock', transcript: '/mock.jsonl', instructions: '## Instructions', handoffAt: after }
+    const fallback = assembleBrief(ctx, base, undefined)
+    expect(fallback).toContain(`Handoff started at ${after}.`)
+    expect(fallback).toContain('## Next Step\nRead the canonical workstream note')
+    const quoted = '## Last Request from the User\nPlease keep my heading:\n## Next Step\nCheck the record.'
+    const summary = assembleBrief(ctx, base, `${quoted}\n\n## Next Step\nUse the previous session date.`)
+    expect(summary).toContain(quoted)
+    expect(summary).toContain('## Suggested Follow-up from the Conversation\nUse the previous session date.')
   })
 })
 

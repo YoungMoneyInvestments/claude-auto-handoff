@@ -236,6 +236,7 @@ async function priorBriefText($: EngineInterface, messages: readonly SessionMess
 
 async function handoff($: EngineInterface, sessionId: string, tokens: number, threshold: number) {
   try {
+    const handoffAt = new Date().toISOString()
     const own = sessionId === seededSession && lineage ? lineage : await storedLineage($, sessionId)
     const messages = await $.session.messages()
     const facts = extractFacts(messages, cfg.ignoreFiles)
@@ -258,7 +259,7 @@ async function handoff($: EngineInterface, sessionId: string, tokens: number, th
     const result = await $.model.complete({
       model: author,
       system: 'You summarize coding sessions into precise handoff briefs.',
-      prompt: briefPrompt(messages, facts, briefTemplate, prior),
+      prompt: briefPrompt(messages, facts, briefTemplate, handoffAt, prior),
       maxTokens: author === 'haiku' ? 4_000 : 6_000,
       timeoutMs: 60_000,
     })
@@ -272,6 +273,7 @@ async function handoff($: EngineInterface, sessionId: string, tokens: number, th
     const cwd = await $.session.cwd()
     const brief = assembleBrief({
       sessionId,
+      handoffAt,
       // Claude Code keeps transcripts under the cwd with every non-alphanumeric character as '-'.
       transcript: transcriptPath ?? `~/.claude/projects/${cwd.replace(/[^a-zA-Z0-9]/g, '-')}/${sessionId}.jsonl`,
       instructions: await template($, 'instructionsTemplate') || LAST_RESORT_INSTRUCTIONS,
@@ -280,7 +282,7 @@ async function handoff($: EngineInterface, sessionId: string, tokens: number, th
     const briefPath = `${briefDir}/${sessionId}.md`
     const pagesDir = `${briefDir}/pages`
     const chain = own?.chain ?? sessionId
-    const header = { from: own?.from, chain, depth: depth !== undefined ? String(depth) : undefined, tokens: String(tokens), at: new Date().toISOString(), cwd }
+    const header = { from: own?.from, chain, depth: depth !== undefined ? String(depth) : undefined, tokens: String(tokens), at: handoffAt, cwd }
     await $.fs.write(briefPath, withHeader(header, brief))
     const link = await viewer($, briefDir, pagesDir, sessionId)
     // A chain keeps its title when the summary failed; with nothing to go on, the folder names the work.
