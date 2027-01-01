@@ -576,6 +576,42 @@ describe('auto-handoff', () => {
     expect(calls.cleared).toBe(1)
   })
 
+  test('progress guard: a persisted pause survives reload and ignores calls without acknowledged edits', async ($, on) => {
+    const messages = [...BASIC]
+    const calls = engine(on, { tokens: 255_000, messages, store: { 'unattended:old-session': 2 } })
+    await $.turn.complete(TURN)
+    await settle(() => false)
+    expect(calls.cleared).toBe(0)
+    expect(await band($)).toContain('paused after 2 handoffs')
+
+    messages.push(msg('assistant', 'checked the file', [
+      { ...edit('/home/test/proj/src/a.ts', 'Read'), text: 'File contents', tool_use_id: 'read-check' },
+      { ...edit('/home/test/proj/src/b.ts'), text: 'File could not be changed', isError: true, tool_use_id: 'failed-edit' },
+      { ...edit('/home/test/proj/src/c.ts'), tool_use_id: 'unacknowledged-edit' },
+    ]))
+    await $.prompt.submit({ text: 'continue the handoff', origin: { kind: 'plugin', name: 'auto-handoff' } } as never)
+    await $.turn.complete(TURN)
+    await settle(() => false)
+    expect(calls.cleared).toBe(0)
+    expect(calls.completes).toBe(0)
+  })
+
+  test('progress guard: an acknowledged worktree edit resumes a persisted pause', async ($, on) => {
+    const messages = [...BASIC]
+    const calls = engine(on, { tokens: 255_000, messages, store: { 'unattended:old-session': 2 } })
+    await $.turn.complete(TURN)
+    await settle(() => false)
+    expect(calls.cleared).toBe(0)
+
+    messages.push(msg('assistant', 'updated the parser', [
+      { ...edit('/home/test/proj/src/parser.ts'), text: 'The file has been updated', tool_use_id: 'successful-edit' },
+    ]))
+    await $.turn.complete(TURN)
+    await settle(() => calls.cleared > 0)
+    expect(calls.completes).toBe(1)
+    expect(calls.cleared).toBe(1)
+  })
+
   test('a seeded session gets 40k of headroom above its floor, not a config field', { options: { headroom: 1_000_000, growth: 1_000_000 } }, async ($, on) => {
     const calls = engine(on, { tokens: 120_000, env: { AUTO_HANDOFF_TOKENS: '100000' } })
     await $.turn.complete(TURN)
@@ -828,30 +864,37 @@ describe('auto-handoff', () => {
     expect(calls.compacts).toBe(0)
   })
 
-  test('a refused tool call hands off at turn end even when the real size comes in under the threshold', async ($, on) => {
-    // Seen live: the gate projected 83.7k, the response measured 72.5k, and the session stopped with no handoff.
+  test('an estimate-only refusal advises a bounded retry and keeps a turn measured under the threshold', async ($, on) => {
+    // Reconciliation after a conservative estimate can put the finished request back under the line.
     const calls = engine(on, { tokens: 67_000, env: { AUTO_HANDOFF_TOKENS: '80000' }, toolChars: 220_000 })
     await $.tool.call({ tool: 'Read', file_path: '/a.txt' })
     const refused = await $.tool.call({ tool: 'Read', file_path: '/b.txt' })
-    expect('deny' in refused && refused.deny?.includes('[auto-handoff] Not run')).toBe(true)
+    const guidance = 'deny' in refused ? refused.deny ?? '' : ''
+    expect(guidance).toMatch(/bounded|offset|limit/i)
+    expect(guidance).not.toContain('Make no more tool calls')
+    expect(calls.ran).toBe(1)
+
     calls.tokens = 72_500
     await $.turn.complete(TURN)
-    await settle(() => calls.cleared > 0)
-    expect(calls.cleared).toBe(1)
+    await settle(() => false)
+    expect(calls.completes).toBe(0)
+    expect(calls.cleared).toBe(0)
   })
 
-  test('a refused tool call hands off at the next request, and the stop line does not claim a size under the threshold', async ($, on) => {
+  test('a refusal does not force a handoff when the next request is under the threshold', async ($, on) => {
     const calls = engine(on, { tokens: 84_000, env: { AUTO_HANDOFF_TOKENS: '80000' } })
     const refused = await $.tool.call({ tool: 'Read', file_path: '/a.txt' })
-    expect('deny' in refused).toBe(true)
-    calls.tokens = 72_500 // the next measurement comes in under the threshold
+    const guidance = 'deny' in refused ? refused.deny ?? '' : ''
+    expect(guidance).toMatch(/bounded|offset|limit/i)
+    expect(calls.ran).toBe(0)
+
+    calls.tokens = 72_500
     const chunks = await step($)
-    expect(calls.steps).toBe(0)
-    const text = chunks.map(c => c.text ?? '').join('')
-    expect(text).toContain('A tool call was refused at the handoff threshold (80k)')
-    expect(text).not.toContain('would carry')
-    await settle(() => calls.cleared > 0)
-    expect(calls.cleared).toBe(1)
+    expect(calls.steps).toBe(1)
+    expect(chunks.some(c => c.kind === 'text' && c.text?.includes('auto-handoff'))).toBe(false)
+    await settle(() => false)
+    expect(calls.completes).toBe(0)
+    expect(calls.cleared).toBe(0)
   })
 
   test('without a refusal, a turn that ends under the threshold does not hand off', async ($, on) => {
@@ -966,7 +1009,7 @@ describe('handoff numbers', () => {
     expect(p).toContain('**Tokens at handoff:** 93105 (93k)')
     expect(p).toContain('**Threshold:** 85000 (85k), from AUTO_HANDOFF_TOKENS')
     expect(p).toContain('starting size (seeded from a handoff):** 45000 (45k)')
-    expect(p).toContain('no user message:** 2')
+    expect(p).toContain('Handoffs in a row without progress:** 2')
     expect(p.indexOf('## Handoff Numbers')).toBeLessThan(p.indexOf('TEMPLATE'))
   })
 
@@ -1207,7 +1250,7 @@ describe('settled starting size', () => {
     await stream.next() // 61k: an unseeded session has no floor, so its second request is not absorbed
     const refused = await $.tool.call({ tool: 'Read', file_path: '/repo/b.ts' })
     while (!(await stream.next()).done) {}
-    expect('deny' in refused && refused.deny?.includes('(61k ≥ 60k)')).toBe(true)
+    expect('deny' in refused && refused.deny?.includes('60k handoff line (estimate 61k)')).toBe(true)
     await $.turn.complete(TURN)
     await settle(() => calls.cleared > 0)
     expect(calls.cleared).toBe(1)
