@@ -1128,9 +1128,18 @@ describe('settled starting size', () => {
   const DIR = '/home/test/.claude/state/auto-handoff'
   type $T = Parameters<TestBody>[0]
 
-  // An unseeded Haiku session past its 95k line hands off; the test then runs in the seeded one.
-  async function seededHaiku($: $T, on: On, requests: number[]) {
-    const calls = engine(on, { tokens: 99_249, model: 'claude-haiku-5-5', requests, toolChars: 6_000 })
+  const haiku = 'claude-haiku-5-5'
+  const haikuLine = modelThreshold(haiku, 250_000).base
+  // Preserve the reproduction's measured distances from the historical 95k rule.
+  const measured = (historical: number) => haikuLine + (historical - 95_000)
+  const thousands = (tokens: number) => `${Math.round(tokens / 1000)}k`
+  const startingSize = measured(98_340)
+  const settledLine = startingSize + 40_000
+  const earlierSessionSize = measured(99_249)
+
+  // The unseeded Haiku session hands off before the two measured starting requests.
+  async function seededHaiku($: $T, on: On, historicalRequests: number[]) {
+    const calls = engine(on, { tokens: earlierSessionSize, model: haiku, requests: historicalRequests.map(measured), toolChars: 6_000 })
     await $.turn.complete(TURN)
     await settle(() => calls.cleared > 0)
     await $.classic.SessionStart({ source: 'clear' })
@@ -1154,42 +1163,42 @@ describe('settled starting size', () => {
     const calls = await seededHaiku($, on, [52_118, 98_340])
     const { read, work } = await seedTurn($)
     expect('deny' in read).toBe(false)
-    expect('deny' in work).toBe(false) // was: "the context is past the handoff threshold (100k ≥ 95k)"
+    expect('deny' in work).toBe(false)
     expect(calls.steps).toBe(2)
     await $.turn.complete(TURN)
     await settle(() => false)
     expect(calls.cleared).toBe(1)
-    expect(calls.written[`${DIR}/auto-handoff.log`]).toContain('floor settled session=new-session-1 tokens=98340')
+    expect(calls.written[`${DIR}/auto-handoff.log`]).toContain(`floor settled session=new-session-1 tokens=${startingSize}`)
 
-    // Real work: the line is 98,340 + 40k = 138,340, not Haiku's 95k and not 52k + 40k.
-    calls.tokens = 136_000
+    // Real work: headroom starts at the measured second request.
+    calls.tokens = settledLine - 2_340
     expect('deny' in await $.tool.call({ tool: 'Read', file_path: '/repo/a.ts' })).toBe(false)
     await $.turn.complete(TURN)
     await settle(() => false)
     expect(calls.cleared).toBe(1)
-    calls.tokens = 139_000
+    calls.tokens = settledLine + 660
     await $.turn.complete(TURN)
     await settle(() => calls.cleared > 1)
     expect(calls.cleared).toBe(2)
     // The brief carries the settled numbers and why the line moved.
-    expect(calls.prompts[1]).toContain("**This session's starting size (seeded from a handoff):** 98340 (98k)")
-    expect(calls.prompts[1]).toContain('from Haiku model rule (95k), raised to leave 40k above the starting size')
+    expect(calls.prompts[1]).toContain(`**This session's starting size (seeded from a handoff):** ${startingSize} (${thousands(startingSize)})`)
+    expect(calls.prompts[1]).toContain(`from Haiku model rule (${thousands(haikuLine)}), raised to leave 40k above the starting size`)
   })
 
   test('the panel names the Haiku line it moved, and the machine cause once per model', async ($, on) => {
     const calls = await seededHaiku($, on, [52_118, 98_340, 52_118, 98_340])
     await seedTurn($)
-    const moved = "threshold 95k (Haiku model rule) is below this session's 98k start: handing off at 138k instead"
-    const cause = "this machine's fresh sessions start at 98k, so Haiku runs above its 95k handoff line: reduce startup context or use a larger-window model"
+    const moved = `threshold ${thousands(haikuLine)} (Haiku model rule) is below this session's ${thousands(startingSize)} start: handing off at ${thousands(settledLine)} instead`
+    const cause = `this machine's fresh sessions start at ${thousands(startingSize)}, so Haiku runs above its ${thousands(haikuLine)} handoff line: reduce startup context or use a larger-window model`
     const first = await band($)
-    expect(first).toContain('✓ handed off · 99k → 98k') // the settled start, not the first request's 52k
+    expect(first).toContain(`✓ handed off · ${thousands(earlierSessionSize)} → ${thousands(startingSize)}`) // the settled second request
     expect(first).toContain(`⚠ ${moved}`)
     expect(first).toContain(`⚠ ${cause}`)
     await clock.advance(10_000)
     expect(await band($)).toContain(cause) // stays up until dismissed
 
     // The next session in the chain gets the moved line again, not the cause.
-    calls.tokens = 139_000
+    calls.tokens = settledLine + 660
     await $.turn.complete(TURN)
     await settle(() => calls.cleared > 1)
     await $.classic.SessionStart({ source: 'clear' })
@@ -1239,7 +1248,7 @@ describe('settled starting size', () => {
     await $.turn.complete(TURN)
     await settle(() => false)
     expect(calls.cleared).toBe(1)
-    expect(calls.written[`${DIR}/auto-handoff.log`]).toContain('floor settled session=new-session-1 tokens=98340')
+    expect(calls.written[`${DIR}/auto-handoff.log`]).toContain(`floor settled session=new-session-1 tokens=${startingSize}`)
   })
 
   test('an unseeded session at a low threshold still hands off as before', async ($, on) => {
