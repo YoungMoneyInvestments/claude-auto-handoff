@@ -31,6 +31,7 @@ function engine(on: On, size: Record<string, number>) {
   })
   const answer = (tool: string) => (calls.ran.push(tool), { result: { content: '' }, text: 'x'.repeat(size[tool] ?? 0) }) as never
   on('tool.call', async (_$, e) => answer(e.tool))
+  // @ts-expect-error The engine emits REPL, which the SDK matcher union omits.
   on('tool.call', { tool: 'REPL' }, async () => answer('REPL'))
   on('tool.call', { tool: 'Poll' } as never, async () => answer('Poll'))
   return calls
